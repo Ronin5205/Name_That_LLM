@@ -1,0 +1,14 @@
+# Ignore everything unless explicitly allowed below.
+*
+
+# Traverse directories so allowed files can be found at any depth.
+!*/
+
+# Keep Python source, notebooks, Markdown, and these ignore rules.
+!*.py
+!*.ipynb
+!*.md
+!.gitignore
+
+# Always ignore Python caches.
+__pycache__/
