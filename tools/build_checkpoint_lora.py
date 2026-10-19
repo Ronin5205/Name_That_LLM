@@ -152,6 +152,181 @@ def build():
         supplied reference. Dataset/checkpoint bundle: CC BY-SA 4.0. Preserve the
         attached attribution file when redistributing derived artifacts.
         ''')
+    # Expand definitions and execution into independently rerunnable cells. Keep the
+    # source module's CLI wrapper, but expose its stages directly in the notebook.
+    compact_cells = cells
+    cells = []
+
+    def step(title, body, role='pipeline-definition'):
+        add('markdown', '### '+title)
+        add('code', body)
+        cells[-1]['metadata']['tags'] = [role]
+
+    def exact_node(source, node):
+        decorators = getattr(node, 'decorator_list', [])
+        first = min([node.lineno]+[item.lineno for item in decorators])
+        return '\n'.join(source.splitlines()[first-1:node.end_lineno])
+
+    def emit_definitions(source, prefix, role):
+        pending = []
+
+        def flush():
+            if pending:
+                step(prefix+' imports / constants', '\n\n'.join(pending), role)
+                pending.clear()
+
+        for node in ast.parse(source).body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                flush()
+                if node.name in ['run_checkpoint_classifier', 'reference_predict']:
+                    continue  # Their execution is expanded below.
+                detail = (ast.get_docstring(node) or '').split('\n')[0]
+                title = prefix+': `'+node.name+'`'+(' — '+detail if detail else '')
+                step(title, exact_node(source, node), role)
+            else:
+                pending.append(exact_node(source, node))
+        flush()
+
+    module_tree = ast.parse(source)
+    run_function = next(node for node in module_tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == 'run_checkpoint_classifier')
+    prediction_function = next(node for node in module_tree.body if isinstance(node, ast.FunctionDef)
+                               and node.name == 'reference_predict')
+
+    def assigned(node, name):
+        return isinstance(node, ast.Assign) and any(isinstance(item, ast.Name) and item.id == name
+            for target in node.targets for item in ast.walk(target))
+
+    def code_for(nodes):
+        return ast.unparse(ast.fix_missing_locations(ast.Module(body=copy_nodes(nodes), type_ignores=[])))
+
+    def copy_nodes(nodes):
+        import copy
+        return copy.deepcopy(nodes)
+
+    def helper(name, args, body):
+        signature = ast.arguments(posonlyargs=[], args=[ast.arg(arg=value) for value in args],
+            vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[])
+        function = ast.FunctionDef(name=name, args=signature, body=copy_nodes(body), decorator_list=[])
+        return code_for([function])
+
+    # Split reference_predict at original statement boundaries, retaining its math.
+    predict_body = prediction_function.body
+    xt_index = next(i for i, node in enumerate(predict_body) if assigned(node, 'xt'))
+    member_index = next(i for i, node in enumerate(predict_body)
+                        if i > xt_index and isinstance(node, ast.For) and isinstance(node.target, ast.Tuple))
+    probability_index = next(i for i, node in enumerate(predict_body) if assigned(node, 'probability'))
+    imports = [node for node in predict_body if isinstance(node, (ast.Import, ast.ImportFrom))]
+    inference_helpers = [
+        ('Fit and score the reference SVC', helper('_notebook_svc',
+            ['reference', 'train', 'test', 'public'], predict_body[:xt_index]+[ast.Return(value=ast.Name(id='logit', ctx=ast.Load()))])),
+        ('Infer same-prompt test groups', helper('_notebook_groups', ['test', 'output_dir'],
+            imports+predict_body[xt_index:member_index]+[ast.Return(value=ast.Tuple(elts=[
+                ast.Name(id='groups', ctx=ast.Load()), ast.Name(id='rows', ctx=ast.Load())], ctx=ast.Load()))])),
+        ('Score one LoRA member and its centered/Gaussian heads', helper('_notebook_lora_member',
+            ['reference', 'name', 'checkpoints', 'base_dirs', 'train', 'test', 'groups', 'rows'],
+            ast.parse("labels = reference.LABELS\ny = train.model.map({label: i for i, label in enumerate(labels)}).to_numpy()\n"
+                "specification = MEMBERS[name]\nlogit = np.zeros((len(test), len(labels)))").body
+            +predict_body[member_index].body+[ast.Return(value=ast.Name(id='logit', ctx=ast.Load()))])),
+        ('Balance probabilities and export the submission', helper('_notebook_export',
+            ['reference', 'logit', 'test', 'output_dir'], ast.parse('labels = reference.LABELS').body
+            +predict_body[probability_index:])),
+    ]
+
+    run_body = run_function.body
+    positions = {name: next(i for i, node in enumerate(run_body) if assigned(node, name))
+                 for name in ['assets', 'data_dir', 'public', 'metadata', 'run_dir', 'official', 'checkpoints', 'submission']}
+    member_loop = next(node for node in run_body[positions['checkpoints']+1:] if isinstance(node, ast.For))
+
+    class MemberReturn(ast.NodeTransformer):
+        def visit_Continue(self, node):
+            return ast.copy_location(ast.Return(value=None), node)
+
+    member_body = [MemberReturn().visit(node) for node in copy_nodes(member_loop.body)]
+
+    for cell in compact_cells:
+        body = cell['source']
+        if cell['cell_type'] == 'markdown':
+            add('markdown', body.replace('embedded reference', 'readable reference cells'))
+        elif 'REFERENCE = types.ModuleType' in body:
+            emit_definitions(reference, 'Copied reference', 'reference-definition')
+            names = sorted({node.name for node in ast.parse(reference).body if isinstance(node, ast.FunctionDef)}
+                | {target.id for node in ast.parse(reference).body if isinstance(node, ast.Assign)
+                   for target in node.targets if isinstance(target, ast.Name)})
+            step('Collect the readable reference functions',
+                'import sys\nimport types\nREFERENCE = types.ModuleType("teach_model_reference")\n'
+                'sys.modules[REFERENCE.__name__] = REFERENCE\n'
+                'REFERENCE.__dict__.update({name: globals()[name] for name in '+repr(names)+'})\n'
+                'REFERENCE_SOURCE_SHA256 = '+repr(reference_hash), 'reference-definition')
+        elif body.startswith('RUN_DIR = run_checkpoint_classifier'):
+            add('markdown', '''
+                ## Execute one stage at a time
+
+                Run these cells in order. After fixing an input path, rerun the failed
+                cell and those below it; the reference definitions do not need rerunning.
+                Training cells reuse completed stages. After changing CFG, restart this
+                execution section so paths, data and the run hash are refreshed together.
+                ''')
+            step('Execution 1 — runtime and checkpoint asset directory',
+                'cfg = CFG\nreference = REFERENCE\n'+code_for(run_body[:positions['data_dir']]), 'execution')
+            step('Execution 2 — read and validate official train/test',
+                code_for(run_body[positions['data_dir']:positions['public']]), 'execution')
+            step('Execution 3 — inspect supplemental schemas and merge public data',
+                code_for(run_body[positions['public']:positions['metadata']]), 'execution')
+            # Hash setup, then one independent checkpoint/base selection cell per model.
+            metadata_loop_index = next(i for i, node in enumerate(run_body[positions['metadata']:], positions['metadata'])
+                                       if isinstance(node, ast.For))
+            step('Execution 4 — initialize checkpoint metadata',
+                code_for([run_body[positions['metadata']]]), 'execution')
+            for name in ['lora8b_v1', 'lora14b_v1']:
+                step('Execution 5 — inspect '+name+' and locate its full Base weights',
+                    'name = '+repr(name)+'\n'+code_for(run_body[metadata_loop_index].body[:-1]), 'execution')
+            member_loop_index = run_body.index(member_loop)
+            hash_loop = ast.For(target=ast.Name(id='name', ctx=ast.Store()),
+                iter=ast.Name(id='MEMBERS', ctx=ast.Load()),
+                body=copy_nodes([run_body[metadata_loop_index].body[-1]]), orelse=[])
+            step('Execution 6 — create output directory and save audited inputs',
+                code_for(run_body[positions['metadata']+1:metadata_loop_index]+[hash_loop]
+                         +run_body[metadata_loop_index+1:member_loop_index]), 'execution')
+            step('Continuation helper — one model, with finished-stage resume',
+                helper('_continue_notebook_member', ['name'], member_body), 'workflow-helper')
+            for name in ['lora8b_v1', 'lora14b_v1']:
+                step('Execution 7 — continue '+name+' on public data, then official data',
+                    '_continue_notebook_member('+repr(name)+')\nprint(checkpoints['+repr(name)+'])', 'execution')
+            for title, function in inference_helpers:
+                step('Inference helper — '+title, function, 'workflow-helper')
+            step('Execution 8 — fit and score the four-view SVC',
+                'SVC_LOGIT = _notebook_svc(reference, train, test, public)\nprint(SVC_LOGIT.shape)', 'execution')
+            step('Execution 9 — infer test groups',
+                'TEST_GROUPS, TWIN_ROWS = _notebook_groups(test, run_dir)\nprint("Grouped rows:", int(TWIN_ROWS.sum()))', 'execution')
+            for name, variable in [('lora8b_v1', 'LORA8_LOGIT'), ('lora14b_v1', 'LORA14_LOGIT')]:
+                step('Execution 10 — '+name+' prediction', variable+' = _notebook_lora_member(\n'
+                    '    reference, '+repr(name)+', checkpoints, base_dirs, train, test, TEST_GROUPS, TWIN_ROWS\n'
+                    ')\nprint('+variable+'.shape)', 'execution')
+            step('Execution 11 — combine, balance and export',
+                'submission = _notebook_export(reference, SVC_LOGIT + LORA8_LOGIT + LORA14_LOGIT, test, run_dir)\n'
+                +code_for(run_body[positions['submission']+1:-1])+'\nRUN_DIR = run_dir\nprint(RUN_DIR)', 'execution')
+        elif body.startswith('import torch'):
+            step('Environment — PyTorch import check', body, 'environment')
+        elif body.startswith('CFG = CheckpointConfig'):
+            step('Configuration — edit input paths and training settings here', body, 'configuration')
+        else:
+            emit_definitions(body, 'Pipeline', 'pipeline-definition')
+
+    # Config is defined before the helper functions. Insert the diagnostic immediately
+    # before execution, after inspect_base_inputs has been defined.
+    execution_start = next(i for i, cell in enumerate(cells) if cell['cell_type'] == 'code'
+                           and cell['metadata'].get('tags') == ['execution'])
+    inventory_cells = [
+        dict(cell_type='markdown', metadata={}, source='### Input inventory — attached model configs\n'),
+        dict(cell_type='code', metadata={'tags': ['diagnostic']}, execution_count=None, outputs=[],
+             source='BASE_INPUT_INVENTORY = inspect_base_inputs(CFG.input_root)\nprint(json.dumps(BASE_INPUT_INVENTORY, indent=2))\n'),
+    ]
+    cells[execution_start-1:execution_start-1] = inventory_cells
+    for index, cell in enumerate(cells):
+        cell['id'] = f'checkpoint-lora-{index:03d}'
+        if cell['cell_type'] == 'code':
+            compile(cell['source'], 'checkpoint_lora_classifier.ipynb', 'exec')
     notebook = dict(cells=cells, metadata=dict(kernelspec=dict(display_name='Python 3',
         language='python', name='python3'), language_info=dict(name='python', version='3.11'),
         kaggle=dict(accelerator='gpu', isInternetEnabled=False)), nbformat=4, nbformat_minor=5)

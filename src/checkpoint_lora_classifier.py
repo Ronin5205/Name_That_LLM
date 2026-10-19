@@ -134,23 +134,72 @@ def inspect_checkpoint(folder, labels):
     return meta, hidden
 
 
-def find_base_checkpoint(cfg, name, hidden):
-    from transformers import AutoConfig
+def base_weight_files_present(folder):
+    folder = Path(folder)
+    for index_name in ['model.safetensors.index.json', 'pytorch_model.bin.index.json']:
+        if (folder/index_name).is_file():
+            index = read_json(folder/index_name)
+            shards = set(index.get('weight_map', {}).values())
+            return bool(shards) and all((folder/shard).is_file() for shard in shards)
+    return (folder/'model.safetensors').is_file() or (folder/'pytorch_model.bin').is_file()
+
+
+def inspect_base_inputs(input_root):
+    inventory = []
+    for path in sorted(Path(input_root).rglob('config.json')):
+        try:
+            data = read_json(path)
+            inventory.append(dict(path=str(path.parent), model_type=data.get('model_type'),
+                hidden_size=data.get('hidden_size'), num_hidden_layers=data.get('num_hidden_layers'),
+                declared_name=data.get('_name_or_path', data.get('name_or_path', '')),
+                quantized=bool(data.get('quantization_config')),
+                weights_present=base_weight_files_present(path.parent)))
+        except (ValueError, OSError, TypeError) as exc:
+            inventory.append(dict(path=str(path.parent), error=str(exc)))
+    return inventory
+
+
+def resolve_base_path(cfg, name, hidden, inventory):
     specification = MEMBERS[name]
     if name in cfg.base_dirs:
         path = Path(cfg.base_dirs[name])
+        data = read_json(path/'config.json')
+        assert data.get('model_type') == 'qwen3' and data.get('hidden_size') == hidden
+        assert data.get('num_hidden_layers') == specification['full_layers']
+        assert not data.get('quantization_config'), 'Attach unquantized Base weights.'
+        if not base_weight_files_present(path):
+            raise FileNotFoundError(f'{path}: full model weights/shards are missing; adapters alone are insufficient.')
+        return path
+    matching = [row for row in inventory if row.get('model_type') == 'qwen3'
+                and row.get('hidden_size') == hidden
+                and row.get('num_hidden_layers') == specification['full_layers']
+                and row.get('weights_present') and not row.get('quantized')]
+    # Architecture does not distinguish pretrained Base from post-trained weights.
+    # Automatic selection therefore also needs Base identity in the actual path/config.
+    markers = [specification['base_name'].lower(), specification['base_name'].lower().replace('qwen3-', '')]
+    candidates = [Path(row['path']) for row in matching if any(marker in
+        (row['path']+' '+str(row.get('declared_name', ''))).lower().replace('_', '-') for marker in markers)]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not matching:
+        message = (f'No complete unquantized Qwen3 model with hidden_size={hidden} and '
+            f'{specification["full_layers"]} layers was found. Attach the full '
+            f'{specification["base_name"]} Transformers weights, not just the LoRA adapter.')
     else:
-        candidates = []
-        marker = specification['base_name'].lower()
-        short_marker = marker.replace('qwen3-', '')
-        for candidate in Path(cfg.input_root).rglob('config.json'):
-            normalized = str(candidate.parent).lower().replace('_', '-')
-            if marker in normalized or short_marker in normalized:
-                data = read_json(candidate)
-                if (data.get('model_type') == 'qwen3' and data.get('hidden_size') == hidden
-                        and data.get('num_hidden_layers') == specification['full_layers']):
-                    candidates.append(candidate.parent)
-        path = require_unique(candidates, specification['base_name']+' base weights')
+        message = ('Matching architectures exist, but the exact Base model is unnamed or ambiguous. '
+            'After confirming which attached input is the pretrained Base, set '
+            f'CFG.base_dirs[{name!r}] to its actual printed directory. Candidates: {matching}')
+    raise ValueError(message+' See the printed inventory and base_input_inventory.json.')
+
+
+def find_base_checkpoint(cfg, name, hidden):
+    from transformers import AutoConfig
+    specification = MEMBERS[name]
+    inventory = inspect_base_inputs(cfg.input_root)
+    print('ACTUAL BASE-MODEL INPUTS:', json.dumps(inventory, indent=2))
+    Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
+    (Path(cfg.output_dir)/'base_input_inventory.json').write_text(json.dumps(inventory, indent=2), encoding='utf-8')
+    path = resolve_base_path(cfg, name, hidden, inventory)
     base = AutoConfig.from_pretrained(path, local_files_only=True)
     assert base.model_type == 'qwen3' and base.hidden_size == hidden
     assert base.num_hidden_layers == specification['full_layers']

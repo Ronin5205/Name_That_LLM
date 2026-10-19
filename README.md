@@ -297,8 +297,20 @@ and both trained readout heads; it never replaces them with newly initialized he
 On Kaggle, keep the supplied CUDA PyTorch installation; the checkpoint requirements
 file deliberately does not request a torch replacement. Restart the kernel after
 installing additional packages, then run the notebook's PyTorch preflight first.
-The embedded reference module includes its own json/os/re imports and is registered
-in sys.modules before execution, so its functions do not depend on notebook globals.
+The notebook shows reference imports, constants and functions directly in separate
+readable cells; it no longer embeds a giant source string in exec(). A registered
+reference namespace collects those visible functions. Its json/os/re imports are
+explicit, and the numbered runtime cell supplies the Transformer/safetensors imports.
+
+The debugging layout has one function/class per definition cell and independent
+execution cells for runtime/assets, official data, supplemental data, each model's
+metadata/base path, output setup, 8B continuation, 14B continuation, SVC scoring,
+test groups, each LoRA member, and final probability balancing/export. An early
+input-inventory cell prints every attached model config without loading weights.
+After correcting an input, rerun the failed execution cell and those below it.
+After changing CFG, restart the execution section to refresh dependent data/paths
+and the run identity together. Finished training stages retain their resume behavior.
+The original all-in-one function remains in the Python script for CLI use.
 
 If `import torch` itself raises an error such as `partially initialized module
 'torch' has no attribute 'library'`, the traceback precedes model/data loading.
@@ -326,6 +338,13 @@ The asset layout is established by the dataset description supplied by the user:
 `pool_v1.parquet` (34,940 public passages), `lora8b_v1/`, `lora14b_v1/`. Each model
 folder has `meta.json`, `heads.safetensors` and `adapter/`. Runtime metadata and tensor
 shapes determine pooling layers, maximum length, hidden dimensions and label order.
+Base-model discovery scans every attached config rather than requiring a folder-name
+substring. It checks architecture and complete model weights/shards, and uses the
+config's declared model identity or path to establish Base provenance. Architecture
+alone cannot distinguish Base from post-trained Qwen3. If identity is missing or
+ambiguous, explicitly set `base_dirs` after confirming the model source. The complete
+scan is printed and saved as `base_input_inventory.json`; absent full weights are
+reported separately from a name/path mismatch.
 Unexpected layouts/task wrappers fail explicitly. Adapter values are compared with
 the loaded tensors; the forward pass is compared with the original merged-weight
 reference before training. The remote metadata/tensor files were not accessible

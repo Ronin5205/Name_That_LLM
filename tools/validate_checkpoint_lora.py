@@ -66,15 +66,22 @@ def main():
     assert reference.shape_text('HELLO world!') == 'X x!'
     assert reference.function_text('The galaxies are vast!') == 'the CONTENT are CONTENT !'
     print('PASS: copied reference imports and runtime global dependencies, including re/json/os.')
-    embedded = next(cell.source for cell in notebook.cells if cell.cell_type == 'code'
-                    and 'REFERENCE = types.ModuleType' in cell.source)
-    embedded_namespace = {'__name__': '__embedded_reference_check__'}
-    exec(compile(embedded, '<embedded-reference-cell>', 'exec'), embedded_namespace)
+    import types
+    readable_module = types.ModuleType('checkpoint_readable_notebook_checks')
+    sys.modules[readable_module.__name__] = readable_module
+    embedded_namespace = readable_module.__dict__
+    for cell in notebook.cells:
+        if cell.cell_type == 'code' and set(cell.metadata.get('tags', [])) & {
+                'reference-definition', 'pipeline-definition', 'configuration', 'workflow-helper'}:
+            assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'exec'
+                           for node in ast.walk(ast.parse(cell.source)))
+            exec(compile(cell.source, '<readable-definition-cell>', 'exec'), embedded_namespace)
     embedded_reference = embedded_namespace['REFERENCE']
     assert sys.modules[embedded_reference.__name__] is embedded_reference
     assert embedded_reference.shape_text('HELLO world!') == 'X x!'
     assert embedded_reference.function_text('The galaxies are vast!') == 'the CONTENT are CONTENT !'
-    print('PASS: generated embedded reference cell executes and registers its module.')
+    assert '_continue_notebook_member' in embedded_namespace and '_notebook_export' in embedded_namespace
+    print('PASS: all readable definition/config/helper cells execute; no embedded exec strings.')
 
     hidden, layers = 6, list(range(1, 9))
     heads = model.ReferenceHeads(hidden, layers, labels)
@@ -91,6 +98,35 @@ def main():
     assert model.adapter_key('base_model.model.layers.2.self_attn.q_proj.lora_A.default.weight') == (
         'layers.2.self_attn.q_proj.lora_A.weight')
     print('PASS: metadata/head shape validation, label ordering and adapter key matching.')
+
+    with tempfile.TemporaryDirectory(prefix='.base_input_checks_', dir=ROOT) as temp:
+        work = Path(temp).resolve()
+        assert ROOT.resolve() in work.parents
+        arbitrary = work/'models'/'renamed-export'/'transformers'/'default'/'1'
+        arbitrary.mkdir(parents=True)
+        base_config = dict(model_type='qwen3', hidden_size=4096, num_hidden_layers=36,
+                           _name_or_path='Qwen/Qwen3-8B-Base')
+        (arbitrary/'config.json').write_text(json.dumps(base_config))
+        (arbitrary/'model.safetensors').touch()  # Structural discovery only, not actual tensor loading.
+        instructed = work/'post-trained-model'
+        instructed.mkdir()
+        (instructed/'config.json').write_text(json.dumps(dict(base_config, _name_or_path='Qwen/Qwen3-8B')))
+        (instructed/'model.safetensors').touch()
+        cfg = model.CheckpointConfig(input_root=str(work), output_dir=str(work/'output'))
+        inventory = model.inspect_base_inputs(work)
+        assert model.resolve_base_path(cfg, 'lora8b_v1', 4096, inventory) == arbitrary
+        rejected(lambda: model.resolve_base_path(cfg, 'lora14b_v1', 5120, inventory))
+        (arbitrary/'model.safetensors').unlink()
+        inventory = model.inspect_base_inputs(work)
+        rejected(lambda: model.resolve_base_path(cfg, 'lora8b_v1', 4096, inventory))
+        cfg.base_dirs['lora8b_v1'] = str(arbitrary)
+        rejected(lambda: model.resolve_base_path(cfg, 'lora8b_v1', 4096, inventory))
+        (arbitrary/'model.safetensors.index.json').write_text(json.dumps({'weight_map': {'x': 'model-00001-of-00001.safetensors'}}))
+        assert not model.base_weight_files_present(arbitrary)
+        (arbitrary/'model-00001-of-00001.safetensors').touch()
+        assert model.base_weight_files_present(arbitrary)
+        assert model.resolve_base_path(cfg, 'lora8b_v1', 4096, inventory) == arbitrary
+    print('PASS: model discovery under renamed folders, config identity, missing weights/shards and Base-vs-posttrained separation.')
 
     torch.manual_seed(42)
     states = tuple(torch.randn(18, 5, hidden, requires_grad=True) for _ in range(9))
@@ -196,6 +232,54 @@ def main():
     assert probabilities.shape == (3, 18) and np.isfinite(probabilities).all()
     np.testing.assert_allclose(probabilities.sum(1), 1, atol=1e-10)
     print('PASS: copied Gaussian fit and exact grouped probabilities on numerical fixtures.')
+
+    # Compare the split notebook inference against the source wrapper. LoRA features
+    # are deterministic numerical fixtures; SVC/Gaussian/grouping/balancing execute.
+    import hashlib
+    with tempfile.TemporaryDirectory(prefix='.split_inference_checks_', dir=ROOT) as temp:
+        work = Path(temp).resolve()
+        assert ROOT.resolve() in work.parents
+        original_out, split_out = work/'original', work/'split'
+        original_out.mkdir()
+        split_out.mkdir()
+        official = pd.DataFrame([dict(id=f'o{prompt}_{i}', prompt_id=f'p{prompt}', model=label,
+            text=f'Official author {label} prompt {prompt}. '+words) for prompt in range(5)
+            for i, label in enumerate(labels)])
+        public = pd.DataFrame([dict(text=f'Public author {label}. '+words, model=label) for label in labels])
+        test = pd.DataFrame([dict(id=f't{i:03d}', text=(f'topic_{i//3} '*45)+f' response_{i}') for i in range(54)])
+        checkpoints = {name: work/name for name in model.MEMBERS}
+        bases = {name: work/(name+'_base') for name in model.MEMBERS}
+
+        def numerical_features(folder, base, texts, batch_size):
+            seed = 8 if Path(folder).name == 'lora8b_v1' else 14
+            features = np.array([np.random.default_rng(int(hashlib.sha256(
+                (str(seed)+text).encode()).hexdigest()[:12], 16)).normal(size=12) for text in texts], dtype=np.float32)
+            rng = np.random.default_rng(seed)
+            readouts = {name: rng.normal(scale=.1, size=shape).astype(np.float32) for name, shape in {
+                'plain.weight': (18, 12), 'plain.bias': (18,),
+                'centered.weight': (18, 12), 'centered.bias': (18,)}.items()}
+            return features, readouts
+
+        original_features = reference.lora_features
+        original_write = pd.DataFrame.to_parquet
+        try:
+            reference.lora_features = numerical_features
+            pd.DataFrame.to_parquet = lambda self, path, index=False: None  # Encoding is explicitly not tested.
+            expected = model.reference_predict(reference, checkpoints, bases, official, test, public, original_out)
+            svc_logit = embedded_namespace['_notebook_svc'](reference, official, test, public)
+            groups, rows = embedded_namespace['_notebook_groups'](test, split_out)
+            assert rows.all() and len(np.unique(groups)) == 18
+            parts = [embedded_namespace['_notebook_lora_member'](reference, name, checkpoints, bases,
+                official, test, groups, rows) for name in model.MEMBERS]
+            actual = embedded_namespace['_notebook_export'](reference, svc_logit+parts[0]+parts[1], test, split_out)
+            pd.testing.assert_frame_equal(expected, actual)
+            expected_prob = pd.read_csv(original_out/'test_probabilities.csv')[labels].to_numpy()
+            actual_prob = pd.read_csv(split_out/'test_probabilities.csv')[labels].to_numpy()
+            np.testing.assert_allclose(expected_prob, actual_prob, atol=1e-10, rtol=1e-10)
+        finally:
+            reference.lora_features = original_features
+            pd.DataFrame.to_parquet = original_write
+    print('PASS: split inference matches original SVC/group/Gaussian/LoRA-head/Sinkhorn probabilities and labels on numerical fixtures.')
     print('NOT RUN: actual released assets, PEFT/base-model load, BF16 GPU training or real Parquet encoding.')
 
 
