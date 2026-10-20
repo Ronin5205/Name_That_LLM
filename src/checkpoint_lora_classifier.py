@@ -45,6 +45,11 @@ class CheckpointConfig:
     weight_decay: float = 0.01
     seed: int = 42
     device: str = 'cuda:0'
+    parallelism: str = 'auto'  # Split decoder layers across all selected GPUs; 'single' disables it.
+    gpu_ids: tuple = ()        # Empty selects every visible CUDA GPU.
+    precision: str = 'auto'    # Native BF16 when all selected GPUs support it, otherwise FP16.
+    gpu_memory_reserve_gib: float = 3.0  # Per-GPU space for activations, adapters and optimizer.
+    micro_triplets_per_batch: int = 1   # Accumulate to triplets_per_batch before each optimizer step.
     gradient_checkpointing: bool = True
     verify_reference_parity: bool = True
     resume_finished_stages: bool = True
@@ -203,7 +208,7 @@ def find_base_checkpoint(cfg, name, hidden):
     base = AutoConfig.from_pretrained(path, local_files_only=True)
     assert base.model_type == 'qwen3' and base.hidden_size == hidden
     assert base.num_hidden_layers == specification['full_layers']
-    assert not getattr(base, 'quantization_config', None), 'Attach the unquantized Base weights for ordinary BF16 LoRA.'
+    assert not getattr(base, 'quantization_config', None), 'Attach the unquantized Base weights for ordinary LoRA.'
     print('Base checkpoint:', path)
     return path
 
@@ -409,11 +414,18 @@ class ReferenceHeads(nn.Module):
         self.centered = nn.Linear(hidden*len(layers), len(labels))
 
     def features(self, hidden_states, attention_mask):
-        mask = attention_mask.unsqueeze(-1).float().clone()
-        mask[:, 0] = 0  # Identical to the supplied reference.
-        denominator = mask.sum(1).clamp(min=1)
-        return torch.cat([norm((hidden_states[layer].float()*mask).sum(1)/denominator)
-                          for layer, norm in zip(self.layers, self.norms)], dim=-1)
+        masks, features = {}, []
+        for layer, norm in zip(self.layers, self.norms):
+            state = hidden_states[layer]
+            if state.device not in masks:
+                mask = attention_mask.to(state.device).unsqueeze(-1).float().clone()
+                mask[:, 0] = 0  # Identical to the supplied reference.
+                masks[state.device] = (mask, mask.sum(1).clamp(min=1))
+            mask, denominator = masks[state.device]
+            pooled = (state.float()*mask).sum(1)/denominator
+            # Transfer only pooled vectors; .to preserves gradients across devices.
+            features.append(norm(pooled.to(norm.weight.device)))
+        return torch.cat(features, dim=-1)
 
     def triplet_loss(self, features, labels, class_weights=None):
         grouped = features.reshape(-1, 3, features.shape[1])
@@ -446,9 +458,147 @@ def verify_loaded_adapter(model, path):
         torch.testing.assert_close(actual, value.to(actual.dtype), rtol=0, atol=0)
 
 
+def training_devices(cfg):
+    """Select visible GPUs in a stable order, with cfg.device as the primary GPU."""
+    if cfg.parallelism not in ['auto', 'single']:
+        raise ValueError('parallelism must be auto or single.')
+    count = torch.cuda.device_count()
+    primary = torch.device(cfg.device)
+    if primary.type != 'cuda' or count == 0:
+        raise ValueError('Training requires at least one CUDA GPU.')
+    primary = primary.index if primary.index is not None else torch.cuda.current_device()
+    if not 0 <= primary < count:
+        raise ValueError(f'Invalid primary CUDA device: {cfg.device}')
+    devices = list(cfg.gpu_ids) if cfg.gpu_ids else list(range(count))
+    if len(set(devices)) != len(devices) or any(type(i) is not int or not 0 <= i < count for i in devices):
+        raise ValueError(f'gpu_ids must be unique visible CUDA indices; found {devices}, visible count {count}.')
+    if cfg.parallelism == 'single':
+        devices = [devices[0] if cfg.gpu_ids else primary]
+    elif primary in devices:
+        devices = [primary]+[i for i in devices if i != primary]
+    if any(not 0 <= i < count for i in devices):
+        raise ValueError(f'Invalid primary CUDA device: {cfg.device}')
+    return devices
+
+
+def training_dtype(cfg, devices):
+    """Choose native BF16 or scaled FP16, including older Kaggle CUDA GPUs."""
+    if cfg.precision not in ['auto', 'bf16', 'fp16']:
+        raise ValueError('precision must be auto, bf16 or fp16.')
+    native_bf16 = all(torch.cuda.get_device_capability(i)[0] >= 8 for i in devices)
+    if cfg.precision == 'bf16' and not native_bf16:
+        raise ValueError('Selected GPUs lack native BF16; use precision=auto or fp16.')
+    return torch.bfloat16 if cfg.precision != 'fp16' and native_bf16 else torch.float16
+
+
+def qwen_training_device_map(config, devices, free_bytes, reserve_gib):
+    """Balance whole decoder layers by weight bytes, reserving training memory."""
+    if reserve_gib < 0 or not devices or len(set(devices)) != len(devices):
+        raise ValueError('Expected distinct GPU indices and a nonnegative memory reserve.')
+    hidden = config.hidden_size
+    head_dim = getattr(config, 'head_dim', None) or hidden//config.num_attention_heads
+    layer_parameters = (2*hidden*config.num_attention_heads*head_dim
+        + 2*hidden*config.num_key_value_heads*head_dim
+        + 3*hidden*config.intermediate_size + 2*hidden + 2*head_dim)
+    if getattr(config, 'attention_bias', False):
+        layer_parameters += (config.num_attention_heads+2*config.num_key_value_heads)*head_dim+hidden
+    layer_bytes = 2*layer_parameters  # BF16 and FP16 both use two bytes per frozen weight.
+    budgets = {i: int(free_bytes[i]-reserve_gib*2**30) for i in devices}
+    used = {i: 0 for i in devices}
+    used[devices[0]] = 2*config.vocab_size*hidden
+    if any(budgets[i] <= 0 or used[i] > budgets[i] for i in devices):
+        raise ValueError('Insufficient free GPU memory for embeddings and the training reserve.')
+    counts = {i: 0 for i in devices}
+    for _ in range(config.num_hidden_layers):
+        candidates = [i for i in devices if used[i]+layer_bytes <= budgets[i]]
+        if not candidates:
+            raise ValueError('Frozen model weights do not fit on the selected GPUs after reserving '
+                             'training memory. Use more/larger GPUs or review gpu_memory_reserve_gib.')
+        chosen = min(candidates, key=lambda i: (used[i]+layer_bytes)/budgets[i])
+        counts[chosen] += 1
+        used[chosen] += layer_bytes
+    mapping = {'embed_tokens': devices[0], 'rotary_emb': devices[0]}
+    offset = 0
+    for device in devices:
+        for layer in range(offset, offset+counts[device]):
+            mapping[f'layers.{layer}'] = device
+        offset += counts[device]
+    mapping['norm'] = mapping[f'layers.{config.num_hidden_layers-1}']
+    return mapping
+
+
+def move_training_tensors(value, device):
+    """Recursively transfer decoder inputs without detaching the autograd graph."""
+    if isinstance(value, torch.Tensor):
+        return value.to(device)
+    if isinstance(value, tuple):
+        return tuple(move_training_tensors(item, device) for item in value)
+    if isinstance(value, list):
+        return [move_training_tensors(item, device) for item in value]
+    if isinstance(value, dict):
+        return {key: move_training_tensors(item, device) for key, item in value.items()}
+    return value
+
+
+def move_decoder_inputs(module, args, kwargs):
+    device = next(module.parameters()).device
+    return move_training_tensors(args, device), move_training_tensors(kwargs, device)
+
+
+def install_training_device_hooks(model):
+    """Replace checkpoint-loader dispatch hooks with differentiable layer transfers."""
+    from accelerate.hooks import remove_hook_from_module
+    remove_hook_from_module(model, recurse=True)
+    for handle in getattr(model, '_training_device_handles', []):
+        handle.remove()
+    model._training_device_handles = [layer.register_forward_pre_hook(move_decoder_inputs, with_kwargs=True)
+                                      for layer in model.layers]
+
+
+def checkpoint_training_layer(function, *args, device, **kwargs):
+    """Move inputs before checkpointing so dropout RNG is saved on the layer's GPU."""
+    from torch.utils.checkpoint import checkpoint
+    return checkpoint(function, *move_training_tensors(args, device), use_reentrant=False,
+                      **move_training_tensors(kwargs, device))
+
+
+def configure_training_checkpointing(trunk, enabled):
+    if enabled:
+        from functools import partial
+        trunk.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+        trunk.enable_input_require_grads()
+        for layer in trunk.get_base_model().layers:
+            layer._gradient_checkpointing_func = partial(checkpoint_training_layer,
+                                                        device=next(layer.parameters()).device)
+
+
+def load_dense_peft_adapter(trunk, adapter_dir):
+    """Load dense LoRA despite an incompatible, unused optional torchao install."""
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    import warnings
+    from peft import PeftModel
+    from peft.tuners.lora import torchao as torchao_backend
+
+    if getattr(trunk, 'is_quantized', False) or getattr(trunk.config, 'quantization_config', None):
+        raise ValueError('This loader requires an unquantized base model.')
+    backend_context = nullcontext()
+    try:
+        torchao_backend.is_torchao_available()
+    except ImportError as exc:
+        if 'Found an incompatible version of torchao' not in str(exc):
+            raise
+        warnings.warn(f'{exc}. Skipping optional torchao dispatch for unquantized LoRA.',
+                      RuntimeWarning, stacklevel=2)
+        # PEFT's dispatcher imports this function by name; patch that local binding.
+        # Restore it even if adapter loading fails. Do not change torch or torchao.
+        backend_context = patch.object(torchao_backend, 'is_torchao_available', return_value=False)
+    with backend_context:
+        return PeftModel.from_pretrained(trunk, adapter_dir, is_trainable=True, local_files_only=True)
+
+
 def load_trainable_checkpoint(folder, base_dir, cfg):
     from transformers import AutoConfig, AutoModel, AutoTokenizer
-    from peft import PeftModel
     from safetensors.torch import load_file
     meta = read_json(folder/'meta.json')
     settings, labels = meta['cfg'], meta['labels']
@@ -457,18 +607,27 @@ def load_trainable_checkpoint(folder, base_dir, cfg):
     config.num_hidden_layers, config.use_cache = settings['keep'], False
     if getattr(config, 'layer_types', None) is not None:
         config.layer_types = config.layer_types[:settings['keep']]
-    trunk = AutoModel.from_pretrained(base_dir, config=config, torch_dtype=torch.bfloat16,
-        local_files_only=True, attn_implementation='sdpa')
+    devices = training_devices(cfg)
+    dtype = training_dtype(cfg, devices)
+    gc.collect()
+    torch.cuda.empty_cache()
+    mapping = qwen_training_device_map(config, devices,
+        {i: torch.cuda.mem_get_info(i)[0] for i in devices}, cfg.gpu_memory_reserve_gib)
+    print('Training precision:', dtype, 'device map:', json.dumps(mapping), flush=True)
+    # An explicit GPU-only map streams weights directly to their target GPUs.
+    # Remove loader hooks before training; our layer hooks preserve autograd.
+    trunk = AutoModel.from_pretrained(base_dir, config=config, torch_dtype=dtype,
+        local_files_only=True, attn_implementation='sdpa', device_map=mapping, low_cpu_mem_usage=True)
+    from accelerate.hooks import remove_hook_from_module
+    remove_hook_from_module(trunk, recurse=True)
     trunk.norm = nn.Identity()  # Checkpoint was trained with its final RMSNorm disabled.
-    trunk = PeftModel.from_pretrained(trunk, folder/'adapter', is_trainable=True, local_files_only=True)
+    trunk = load_dense_peft_adapter(trunk, folder/'adapter')
     verify_loaded_adapter(trunk, folder/'adapter')
     trainable = [name for name, value in trunk.named_parameters() if value.requires_grad]
     assert trainable and all('lora_A.' in name or 'lora_B.' in name for name in trainable)
-    trunk.to(cfg.device)
-    if cfg.gradient_checkpointing:
-        trunk.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
-        trunk.enable_input_require_grads()
-    heads = ReferenceHeads(hidden, settings['layers'], labels).float().to(cfg.device)
+    install_training_device_hooks(trunk.get_base_model())
+    configure_training_checkpointing(trunk, cfg.gradient_checkpointing)
+    heads = ReferenceHeads(hidden, settings['layers'], labels).float().to(f'cuda:{devices[0]}')
     heads.load_state_dict(load_file(str(folder/'heads.safetensors')), strict=True)
     tokenizer = AutoTokenizer.from_pretrained(base_dir, local_files_only=True)
     tokenizer.padding_side = 'right'
@@ -484,7 +643,7 @@ def peft_features(trunk, heads, tokenizer, texts, max_length, device):
     heads.eval()
     ids = tokenizer(list(texts), add_special_tokens=False, truncation=True, max_length=max_length)['input_ids']
     ids = [row+[tokenizer.eos_token_id] for row in ids]
-    batch = tokenizer.pad({'input_ids': ids}, return_tensors='pt').to(device)
+    batch = tokenizer.pad({'input_ids': ids}, return_tensors='pt').to(trunk.get_input_embeddings().weight.device)
     hidden = trunk(**batch, output_hidden_states=True, use_cache=False).hidden_states
     return heads.features(hidden, batch['attention_mask']).cpu().numpy()
 
@@ -506,13 +665,19 @@ def train_stage(trunk, heads, tokenizer, meta, frame, cfg, phase):
     steps = sum(map(len, epoch_batches))
     scheduler = get_cosine_schedule_with_warmup(optimizer,
         num_warmup_steps=int(steps*cfg.warmup_ratio), num_training_steps=steps)
+    dtype = training_dtype(cfg, training_devices(cfg))
+    scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
+    input_device = trunk.get_input_embeddings().weight.device
+    head_device = heads.plain.weight.device
+    if cfg.micro_triplets_per_batch < 1:
+        raise ValueError('micro_triplets_per_batch must be positive.')
     class_weights = None
     if external:
         eligible = np.unique(np.concatenate(sampler.groups))
         counts = frame.iloc[eligible].model.value_counts().reindex(meta['labels'], fill_value=0).to_numpy()
         if (counts == 0).any():
             raise ValueError('A model class is absent from eligible external triplets; inspect source prompt metadata.')
-        class_weights = torch.tensor(len(eligible)/(len(counts)*counts), dtype=torch.float32, device=cfg.device)
+        class_weights = torch.tensor(len(eligible)/(len(counts)*counts), dtype=torch.float32, device=head_device)
     history = []
     for epoch, batches in enumerate(epoch_batches, 1):
         loader = DataLoader(dataset, batch_sampler=batches, num_workers=0,
@@ -521,26 +686,46 @@ def train_stage(trunk, heads, tokenizer, meta, frame, cfg, phase):
         heads.train()
         sums = np.zeros(3)
         for step, batch in enumerate(loader, 1):
-            batch = {key: value.to(cfg.device) for key, value in batch.items()}
-            labels = batch.pop('labels')
+            # Keep the effective batch on CPU; only one or more complete triplets
+            # occupy activation memory at a time. Centering never splits a triplet.
+            labels = batch.pop('labels').to(head_device)
+            total_weight = class_weights[labels].sum() if class_weights is not None else len(labels)
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                hidden = trunk(**batch, output_hidden_states=True, use_cache=False).hidden_states
-            features = heads.features(hidden, batch['attention_mask'])
-            loss, plain, centered = heads.triplet_loss(features, labels, class_weights)
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f'Non-finite loss in {phase}, epoch {epoch}, step {step}')
-            loss.backward()
-            optimizer.step()
-            scheduler.step()
-            sums += [loss.item(), plain.item(), centered.item()]
+            batch_losses = np.zeros(3)
+            micro_size = 3*cfg.micro_triplets_per_batch
+            for start in range(0, len(labels), micro_size):
+                stop = min(start+micro_size, len(labels))
+                micro_labels = labels[start:stop]
+                micro = {key: value[start:stop].to(input_device) for key, value in batch.items()}
+                # Padding length need only cover this microbatch, not the whole effective batch.
+                length = int(micro['attention_mask'].sum(1).max().item())
+                micro = {key: value[:, :length] for key, value in micro.items()}
+                with torch.autocast(device_type='cuda', dtype=dtype):
+                    hidden = trunk(**micro, output_hidden_states=True, use_cache=False).hidden_states
+                features = heads.features(hidden, micro['attention_mask'])
+                loss, plain, centered = heads.triplet_loss(features, micro_labels, class_weights)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f'Non-finite loss in {phase}, epoch {epoch}, step {step}')
+                weight = (class_weights[micro_labels].sum()/total_weight if class_weights is not None
+                          else (stop-start)/total_weight)
+                scaler.scale(loss*weight).backward()
+                factor = float(weight)
+                batch_losses += factor*np.array([loss.item(), plain.item(), centered.item()])
+                del hidden, features, loss, plain, centered, micro, micro_labels, weight
+            previous_scale = scaler.get_scale()
+            scaler.step(optimizer)
+            scaler.update()
+            if scaler.get_scale() >= previous_scale:  # Do not advance after an FP16 overflow skip.
+                scheduler.step()
+            sums += batch_losses
             if step == 1 or step % 25 == 0 or step == len(batches):
-                print(f'{phase} epoch {epoch}/{epochs} step {step}/{len(batches)} loss={loss.item():.5f}', flush=True)
-            del hidden, features, loss, plain, centered, batch, labels
+                print(f'{phase} epoch {epoch}/{epochs} step {step}/{len(batches)} '
+                      f'loss={batch_losses[0]:.5f}', flush=True)
+            del batch, labels, total_weight
         history.append(dict(phase=phase, epoch=epoch, steps=len(batches),
             loss=float(sums[0]/len(batches)), plain_loss=float(sums[1]/len(batches)),
             centered_loss=float(sums[2]/len(batches))))
-    del optimizer, scheduler
+    del optimizer, scheduler, scaler
     return history
 
 
@@ -556,6 +741,8 @@ def save_checkpoint(folder, trunk, heads, tokenizer, meta, history):
     tokenizer.save_pretrained(folder/'tokenizer')
     updated = copy.deepcopy(meta)
     updated['continuation'] = dict(source='nishantdahal/ntl-two-stage-lora', history=history,
+        device_map=getattr(trunk, 'hf_device_map', {}),
+        precision=str(trunk.get_input_embeddings().weight.dtype),
         evaluation='No independent official CV: released checkpoints already trained on all official rows.')
     (folder/'meta.json').write_text(json.dumps(updated, indent=2), encoding='utf-8')
     (folder/'history.json').write_text(json.dumps(history, indent=2), encoding='utf-8')
@@ -659,8 +846,16 @@ def run_checkpoint_classifier(cfg, reference=None):
         assert cfg.external_epochs > 0 and cfg.official_epochs > 0
     if not torch.cuda.is_available():
         raise RuntimeError('Run this checkpoint pipeline in a CUDA GPU environment.')
-    if cfg.mode == 'continue_train' and not torch.cuda.is_bf16_supported():
-        raise RuntimeError('The documented training recipe uses BF16; choose a BF16-capable GPU.')
+    runtime = None
+    if cfg.mode == 'continue_train':
+        devices = training_devices(cfg)
+        dtype = training_dtype(cfg, devices)
+        if cfg.micro_triplets_per_batch < 1:
+            raise ValueError('micro_triplets_per_batch must be positive.')
+        runtime = dict(precision=str(dtype), parallelism=cfg.parallelism,
+            devices=[dict(index=i, name=torch.cuda.get_device_name(i),
+                          total_gib=torch.cuda.get_device_properties(i).total_memory/2**30) for i in devices])
+        print('TRAINING RUNTIME:', json.dumps(runtime, indent=2))
     reference.AutoConfig, reference.AutoModel, reference.AutoTokenizer = AutoConfig, AutoModel, AutoTokenizer
     reference.load_file = load_file
     set_seed(cfg.seed)
@@ -677,7 +872,7 @@ def run_checkpoint_classifier(cfg, reference=None):
     public, schema_reports = load_public_data(cfg, assets, train, reference.LABELS)
     metadata, base_dirs = {}, {}
     digest = hashlib.sha256(json.dumps(asdict(cfg), sort_keys=True).encode())
-    digest.update(b'checkpoint-continuation-v1')
+    digest.update(b'checkpoint-continuation-v2-model-parallel')
     for name in MEMBERS:
         metadata[name], hidden = inspect_checkpoint(assets/name, reference.LABELS)
         assert hidden == MEMBERS[name]['hidden_size']
@@ -694,6 +889,7 @@ def run_checkpoint_classifier(cfg, reference=None):
     (run_dir/'data_schema_audit.json').write_text(json.dumps(schema_reports, indent=2), encoding='utf-8')
     (run_dir/'run_settings.json').write_text(json.dumps(dict(config=asdict(cfg), source_assets=str(assets),
         base_dirs={key: str(value) for key, value in base_dirs.items()},
+        runtime=runtime,
         evaluation='Continuation from checkpoints already trained on all official rows; no independent official CV.'), indent=2), encoding='utf-8')
     public.to_parquet(run_dir/'pool_v1.parquet', index=False)
     official = train[['text', 'model']].assign(source='official', prompt_key='official::'+train.prompt_id.astype(str))

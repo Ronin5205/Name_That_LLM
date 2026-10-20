@@ -73,10 +73,16 @@ def build():
 
         Attach the competition, `nishantdahal/ntl-two-stage-lora`, exact
         **Qwen3-8B-Base and Qwen3-14B-Base** weights, and the five added passage
-        datasets. Standard LoRA, unquantized BF16, one sufficiently large CUDA GPU.
+        datasets. Standard unquantized LoRA, with decoder layers split across all
+        visible CUDA GPUs by default. Native BF16 is selected when supported by all
+        selected GPUs; otherwise FP16 with gradient scaling is used (including T4s).
+        Complete prompt triplets are accumulated in small microbatches to retain the
+        effective batch size while reducing activation memory. Models train sequentially.
         Keep Kaggle's supplied CUDA PyTorch installation. Install only the additional
         packages in requirements-checkpoint-lora.txt before running offline, then
         restart the kernel before importing torch. This notebook does not install packages.
+        For unquantized LoRA, a scoped compatibility fallback skips PEFT's optional
+        torchao dispatch if its version probe rejects an unused torchao installation.
 
         Default continuation: one epoch on the released pool plus the five datasets
         (deduplicated), then two epochs on official train, using the documented two-stage
@@ -103,6 +109,17 @@ def build():
         print('Loaded from:', torch.__file__)
         print('CUDA build:', torch.version.cuda)
         print('GPU available:', torch.cuda.is_available())
+        print('Visible CUDA GPUs:', torch.cuda.device_count())
+        for index in range(torch.cuda.device_count()):
+            properties = torch.cuda.get_device_properties(index)
+            print(index, properties.name, round(properties.total_memory / 2**30, 2), 'GiB',
+                  'compute capability:', torch.cuda.get_device_capability(index))
+        from importlib.metadata import version, PackageNotFoundError
+        for package in ['transformers', 'peft', 'torchao']:
+            try:
+                print(package + ':', version(package))
+            except PackageNotFoundError:
+                print(package + ': not installed')
         assert hasattr(torch, 'library'), 'Incomplete PyTorch import; restart the kernel/session.'
         assert torch.ones(1).sum().item() == 1
         ''')
@@ -131,6 +148,11 @@ def build():
                     external_epochs=1,
                     official_epochs=2,
                     triplets_per_batch=6,
+                    micro_triplets_per_batch=1,  # Three passages at a time; same effective batch.
+                    parallelism='auto',          # Split layers across all visible GPUs.
+                    gpu_ids=(),                  # Or (0, 1) to select two GPUs explicitly.
+                    precision='auto',            # BF16 on capable GPUs, otherwise scaled FP16.
+                    gpu_memory_reserve_gib=3.0,   # Space per GPU beyond frozen base weights.
                     seed=42,
                 )
                 ''')

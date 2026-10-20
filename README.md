@@ -290,8 +290,9 @@ Attach the official competition data, `nishantdahal/ntl-two-stage-lora`, the fiv
 requested supplemental passage datasets, and the exact Qwen3-8B-Base and
 Qwen3-14B-Base model weights. Install
 [`requirements-checkpoint-lora.txt`](requirements-checkpoint-lora.txt) in the GPU
-environment before running offline. Standard BF16 LoRA continuation uses one
-sufficiently large GPU. It loads existing adapters, the eight learned LayerNorms,
+environment before running offline. Standard unquantized LoRA continuation splits
+decoder layers across the selected CUDA GPUs, or uses one GPU when only one is
+available. It loads existing adapters, the eight learned LayerNorms,
 and both trained readout heads; it never replaces them with newly initialized heads.
 
 On Kaggle, keep the supplied CUDA PyTorch installation; the checkpoint requirements
@@ -311,6 +312,44 @@ After correcting an input, rerun the failed execution cell and those below it.
 After changing CFG, restart the execution section to refresh dependent data/paths
 and the run identity together. Finished training stages retain their resume behavior.
 The original all-in-one function remains in the Python script for CLI use.
+
+`parallelism='auto'` uses all visible GPUs by default; `gpu_ids=(0, 1)` restricts
+training to those two, and `parallelism='single'` uses one. The notebook prints GPU
+names, memory, precision and each model's layer map. Frozen weights are streamed
+directly to an explicit GPU-only map, balanced by free memory with
+`gpu_memory_reserve_gib=3.0` reserved per GPU for training. Loader dispatch hooks
+are replaced by differentiable layer-input transfers before training. Activations,
+rotary inputs and attention masks follow the decoder layers; pooled features move
+to the classifier heads on the primary GPU. Checkpoint recomputation captures RNG
+on each layer's GPU. This is single-process model parallelism: the 8B and 14B
+members still train sequentially, and additional GPUs primarily provide memory.
+
+`precision='auto'` selects native BF16 if every selected GPU supports it; otherwise
+it uses FP16 with gradient scaling, allowing T4 sessions. Explicit `bf16` or `fp16`
+is also accepted. `micro_triplets_per_batch=1` processes three passages at a time
+and accumulates gradients to `triplets_per_batch=6` before an optimizer step.
+Centering always sees complete triplets; external class-weighted losses are
+accumulated using their weight sums to preserve the effective-batch objective.
+Padding is trimmed per microbatch. These defaults address backward-pass memory
+pressure without reducing the effective batch size or quantizing base weights.
+The model weights and training reserve must still fit on the selected GPUs.
+Restart the Kaggle kernel before using the updated notebook after an OOM, since
+the failed cell's traceback can retain live CUDA tensors. New configuration fields
+and the updated pipeline identity create a new run directory.
+
+If continuation fails with `Found an incompatible version of torchao` (for example,
+0.10.0 with a PEFT version requiring 0.16.0), use the regenerated notebook. Its dense
+adapter loader catches that specific optional-backend probe failure and temporarily
+disables torchao dispatch only during adapter loading. Other import/load errors still
+propagate, quantized models are rejected, and the original probe is restored afterward.
+The CUDA PyTorch installation and checkpoint tensors are unchanged. Package versions
+are printed by the environment cell. The `UNEXPECTED` upper-layer and `lm_head` keys
+in the shown load report are expected: the reference deliberately retains only `keep`
+decoder layers and uses classifier heads instead of the language-model output head.
+
+Run the dependency-free regression check with
+`python tools/validate_dense_peft_adapter.py`. The full CPU validator below additionally
+requires PyTorch; actual checkpoint continuation still requires the Kaggle GPU assets.
 
 If `import torch` itself raises an error such as `partially initialized module
 'torch' has no attribute 'library'`, the traceback precedes model/data loading.
@@ -405,6 +444,10 @@ models are Apache 2.0, as identified by the asset author.
 python tools/build_checkpoint_lora.py
 # CPU validation requires torch/numpy/pandas/nbformat/sklearn.
 python tools/validate_checkpoint_lora.py
+# Placement/precision, accumulated gradients, and tiny real Qwen3/PEFT round-trip.
+python tools/validate_checkpoint_multigpu.py
+# On a CUDA machine with at least two GPUs, also exercise cross-GPU backward.
+python tools/validate_checkpoint_multigpu.py --gpu-smoke
 ```
 
 ## Qwen3 LoRA baseline
